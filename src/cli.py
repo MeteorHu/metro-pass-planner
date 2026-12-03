@@ -47,6 +47,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="激活当天实际能坐几次；晚上才激活、只坐回程一趟就填 1",
     )
     parser.add_argument("--exclude", default="", help="不坐车的日期，逗号分隔，如 2026-12-10,2026-12-11")
+    parser.add_argument(
+        "--flex-days", type=int, default=0,
+        help="激活当月预计有几天不坐车但日期未定；枚举所有排布给净省区间与稳健推荐（默认 0）",
+    )
     parser.add_argument("--plan", type=int, choices=(35, 45, 60, 90), default=None, help="只看指定档位")
     parser.add_argument("--no-refund", action="store_true", help="按「不办理退票」计算")
 
@@ -96,6 +100,8 @@ def _build_config(args: argparse.Namespace) -> Config:
             raise ValueError(f"--{name.replace('_', '-')} 不能为负数")
     if args.first_day_trips is not None and args.first_day_trips < 0:
         raise ValueError("--first-day-trips 不能为负数")
+    if args.flex_days < 0:
+        raise ValueError("--flex-days 不能为负数")
     if args.month_opening_spend is not None and args.month_opening_spend < 0:
         raise ValueError("--month-opening-spend 不能为负数")
     if args.month_opening_spend is not None and args.no_month_context:
@@ -116,6 +122,7 @@ def _build_config(args: argparse.Namespace) -> Config:
         holiday_trips=args.holiday_trips,
         first_day_trips=args.first_day_trips,
         excluded=excluded,
+        flex_days=args.flex_days,
         bus_fare=args.bus_fare,
         bus_per_day=args.bus_per_day,
         bus_discount=args.bus_discount,
@@ -165,6 +172,7 @@ def render(
     cfg: Config,
     only: bool,
     data: CalendarData,
+    flex_summary: dict | None = None,
 ) -> str:
     title = (
         "上海地铁计次票方案（指定档位复盘；激活日 = 输入当天）"
@@ -223,6 +231,20 @@ def render(
     out.append(f"窗口内      可乘车 {ride_days} 天，共 {best.capacity} 次{first_note}")
     out.append(f"日历        {calendar_strip(days)}")
     out.append("            W 通勤  M 调休上班  E 周末  H 法定假期  X 排除  F 首日")
+    if flex_summary:
+        f = flex_summary
+        out.append(
+            f"日期未定    激活当月 {f['days']} 天（{f['month']}）；可选通勤工作日 "
+            f"{f['candidateDays']} 天，共 {f['arrangements']} 种排布，金额等价 {f['classes']} 类"
+        )
+        out.append(
+            f"稳健推荐    {f['robustLabel']}      净省 {f['savingMin']:.2f} ~ "
+            f"{f['savingMax']:.2f} 元（最坏 ~ 最好，取最坏情况也最省的档位）"
+        )
+        out.append("各档最坏    " + " ｜ ".join(
+            f"{item['label']} {item['savingMin']:.2f}" for item in f["ranges"]
+        ))
+        out.append("            上表明细取「推荐档净省最坏」的那个排布；日历是其中一种示例。")
     out.append("")
 
     label = "指定档位" if only else "推荐"
@@ -237,7 +259,11 @@ def render(
     out.extend(_table(results, best, only, show_bus))
     out.append(DASH)
     out.append("提醒")
-    for index, note in enumerate(build_advice(best, days, cfg, data, start, end, only=only), 1):
+    notes = build_advice(best, days, cfg, data, start, end, only=only)
+    if flex_summary:
+        from .flex import advice_note
+        notes.append(advice_note(flex_summary))
+    for index, note in enumerate(notes, 1):
         out.append(f"  {index}. {note}")
     return "\n".join(out)
 
@@ -269,13 +295,21 @@ def main(argv: list[str] | None = None) -> int:
     opening = {(start.year, start.month): opening_spent}
 
     try:
-        best, results = optimize(
-            trips, cfg, only=args.plan, transfers=transfers, bus_days=bus_days,
-            opening=opening,
-        )
+        if cfg.flex_days > 0:
+            from . import flex
+            analysis = flex.analyze(start, cfg, data, days, opening, only=args.plan)
+            best, results = analysis.best, list(analysis.results)
+            days = list(analysis.days_calendar)
+            flex_summary = analysis.summary()
+        else:
+            best, results = optimize(
+                trips, cfg, only=args.plan, transfers=transfers, bus_days=bus_days,
+                opening=opening,
+            )
+            flex_summary = None
     except ValueError as exc:
         print(f"输入有误：{exc}", file=sys.stderr)
         return 2
 
-    print(render(start, end, days, best, results, cfg, args.plan is not None, data))
+    print(render(start, end, days, best, results, cfg, args.plan is not None, data, flex_summary))
     return 0

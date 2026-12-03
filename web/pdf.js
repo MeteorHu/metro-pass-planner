@@ -226,6 +226,12 @@
       }
       txt(saving, x, y + 26, 27, saveColor, true);
       y += 26 + 10;
+      if (r.flex) {
+        txt("日期未定：" + r.flex.arrangements + " 种排布下净省 " +
+          f2(r.flex.savingMin) + " ~ " + f2(r.flex.savingMax) + " 元（主数字取最坏排布）",
+          x, y + 20, 18, COLOR.muted);
+        y += 20 + 6;
+      }
       txt("有效期 " + r.start + " ~ " + r.end + "（至截止日运营结束） · 周" +
         r.weekdayCN + "激活", x, y + 20, 19, COLOR.muted);
       y += 20 + 2;
@@ -271,6 +277,8 @@
         String(Number((cfg.discount * 10).toFixed(2))) + " 折、次月清零；本月此前 " +
         f2(r.openingSpent) + " 元"]
     ];
+    if (r.flex) kv.push(["日期未定调休", "激活当月 " + r.flex.days + " 天，" +
+      r.flex.candidateDays + " 个可选工作日 / " + r.flex.arrangements + " 种排布"]);
     if (r.months.length > 1) kv.push(["跨月", "窗口跨 " + r.months.length + " 个自然月：" + r.months.join("、")]);
     if (showBus) {
       kv.push(["公交", cfg.busPerDay + " 次/通勤日 × " + f2(cfg.busFare) +

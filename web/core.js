@@ -20,6 +20,7 @@
     holidayTrips: 0,
     firstDayTrips: null,
     excluded: [],
+    flexDays: 0,
     busFare: 2.0,
     busPerDay: 0,
     busDiscount: 1.0,
@@ -89,6 +90,7 @@
     );
     if (c.firstDayTrips === "" || c.firstDayTrips === undefined) c.firstDayTrips = null;
     if (c.monthOpeningSpend === "" || c.monthOpeningSpend === undefined) c.monthOpeningSpend = null;
+    c.flexDays = Math.max(0, Math.floor(Number(c.flexDays) || 0));
     return c;
   }
 
@@ -242,6 +244,171 @@
       }
     }
     return { best: best, results: results };
+  }
+
+  // ---- 「本月调休 N 天、日期未定」：区间 + 稳健推荐（与 src/flex.py 对齐）----
+  // 票价只依赖逐次行程的 (自然月, 联乘标志) 序列；连续相同模式的日子合并成段，
+  // 枚举「每段扣几天」即可覆盖全部 C(W,N) 种排布，权重为各段组合数之积。
+  function comb(n, k) {
+    if (k < 0 || k > n) return 0;
+    k = Math.min(k, n - k);
+    let r = 1;
+    for (let i = 1; i <= k; i++) r = r * (n - k + i) / i;
+    return Math.round(r);
+  }
+
+  function patternOf(item, cfg) {
+    if (item.trips <= 0) return "";
+    const flags = flattenTransfers([item], cfg);
+    return monthKey(item.day) + "|" + flags.map(function (f) { return f ? "1" : "0"; }).join("");
+  }
+
+  function segmentsOf(days, cfg, candidate) {
+    const segments = [];
+    let previous = null;
+    for (let i = 0; i < days.length; i++) {
+      const pattern = patternOf(days[i], cfg);
+      if (!pattern) continue;
+      if (pattern !== previous) {
+        segments.push([]);
+        previous = pattern;
+      }
+      if (candidate.has(i)) segments[segments.length - 1].push(i);
+    }
+    return segments.filter(function (seg) { return seg.length > 0; });
+  }
+
+  function* allocations(counts, total) {
+    const suffix = new Array(counts.length + 1).fill(0);
+    for (let i = counts.length - 1; i >= 0; i--) suffix[i] = suffix[i + 1] + counts[i];
+    const acc = [];
+    function* walk(i, remaining) {
+      if (remaining > suffix[i]) return;
+      if (i === counts.length) {
+        if (remaining === 0) yield acc.slice();
+        return;
+      }
+      for (let x = 0; x <= Math.min(counts[i], remaining); x++) {
+        acc.push(x);
+        yield* walk(i + 1, remaining - x);
+        acc.pop();
+      }
+    }
+    yield* walk(0, total);
+  }
+
+  function argmax(values) {
+    let best = 0;
+    for (let i = 1; i < values.length; i++) if (values[i] > values[best]) best = i;
+    return best;
+  }
+
+  function score(v) { return Math.round(v * 1e9) / 1e9; }
+
+  function flexAdviceNote(f) {
+    return "日期未定：已在激活当月（" + f.month + "）的 " + f.candidateDays +
+      " 个通勤工作日里枚举 " + f.arrangements + " 种排布（金额等价归为 " + f.classes +
+      " 类），按「最坏情况下也最省」推荐 " + f.robustLabel + "；该档净省随调休落在哪几天在 " +
+      f2(f.savingMin) + " ~ " + f2(f.savingMax) +
+      " 元之间。确定具体日期后改用「不坐车日期」重算，可得到更贴近实际的结果。";
+  }
+
+  function analyzeFlex(start, cfg, days, opening, only) {
+    const n = cfg.flexDays;
+    const month = monthKey(start);
+    const candidate = new Set();
+    for (let i = 0; i < days.length; i++) {
+      const item = days[i];
+      if (monthKey(item.day) === month &&
+          (item.kind === "workday" || item.kind === "makeup") && item.trips > 0) {
+        candidate.add(i);
+      }
+    }
+    const w = candidate.size;
+    if (n > w) {
+      throw new Error("激活当月只有 " + w + " 个可选通勤工作日，无法安排 " + n + " 天日期未定的调休");
+    }
+    const arrangements = comb(w, n);
+    const segments = segmentsOf(days, cfg, candidate);
+    const counts = segments.map(function (seg) { return seg.length; });
+    const scenarios = [];
+    let totalWeight = 0;
+
+    for (const allocation of allocations(counts, n)) {
+      const removed = new Set();
+      let weight = 1;
+      for (let s = 0; s < segments.length; s++) {
+        const seg = segments[s], x = allocation[s];
+        for (let t = 0; t < x; t++) removed.add(seg[t]);
+        weight *= comb(seg.length, x);
+      }
+      const scenarioDays = days.map(function (item, i) {
+        const gone = removed.has(i);
+        return {
+          day: item.day, trips: gone ? 0 : item.trips,
+          kind: gone ? "excluded" : item.kind, first: item.first
+        };
+      });
+      const trips = flatten(scenarioDays);
+      const transfers = flattenTransfers(scenarioDays, cfg);
+      const busDays = busTripDays(scenarioDays);
+      const chosen = optimize(trips, cfg, null, transfers, busDays, opening);
+      const savings = chosen.results.map(function (r) { return r.saving; });
+      scenarios.push({
+        days: scenarioDays, results: chosen.results, savings: savings,
+        weight: weight, winner: argmax(savings)
+      });
+      totalWeight += weight;
+    }
+
+    const prices = [0].concat(PLANS.map(function (p) { return p.price; }));
+    const labels = ["不买"].concat(PLANS.map(function (p) { return label(p); }));
+    const planCounts = [0].concat(PLANS.map(function (p) { return p.count; }));
+    const ranges = [];
+    for (let j = 0; j < 5; j++) {
+      let mn = Infinity, mx = -Infinity, win = 0;
+      for (const sc of scenarios) {
+        const v = sc.savings[j];
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+        if (sc.winner === j) win += sc.weight;
+      }
+      ranges.push({
+        count: planCounts[j], label: labels[j], savingMin: mn,
+        savingMax: mx, winRatio: win / totalWeight
+      });
+    }
+    let robustIndex = 0;
+    for (let j = 1; j < 5; j++) {
+      const a = score(ranges[j].savingMin), b = score(ranges[robustIndex].savingMin);
+      if (a > b || (a === b && prices[j] < prices[robustIndex])) robustIndex = j;
+    }
+
+    let worst = scenarios[0];
+    for (const sc of scenarios) {
+      if (sc.savings[robustIndex] < worst.savings[robustIndex]) worst = sc;
+    }
+    let best, resultsOut;
+    if (only === null || only === undefined) {
+      best = worst.results[robustIndex];
+      resultsOut = worst.results;
+    } else {
+      resultsOut = worst.results.filter(function (r) {
+        return r.plan && r.plan.count === Number(only);
+      });
+      if (!resultsOut.length) throw new Error("未知档位：" + only);
+      best = resultsOut[0];
+    }
+
+    const summary = {
+      days: n, month: month, candidateDays: w, arrangements: arrangements,
+      classes: scenarios.length, robustIndex: robustIndex,
+      robustLabel: ranges[robustIndex].label,
+      savingMin: ranges[robustIndex].savingMin,
+      savingMax: ranges[robustIndex].savingMax,
+      ranges: ranges
+    };
+    return { best: best, results: resultsOut, days: worst.days, summary: summary };
   }
 
   function buildAdvice(best, days, cfg, data, start, end, only) {
@@ -445,16 +612,27 @@
     const opening = {};
     opening[monthKey(start)] = openingSpent;
 
-    const chosen = optimize(trips, cfg, opts.only || null, transfers, busDays, opening);
-    const advice = buildAdvice(chosen.best, days, cfg, data, start, end, opts.only != null);
+    let chosen, shownDays = days, shownBusDays = busDays, flexSummary = null;
+    if (cfg.flexDays > 0) {
+      const outcome = analyzeFlex(start, cfg, days, opening, opts.only || null);
+      chosen = { best: outcome.best, results: outcome.results };
+      shownDays = outcome.days;
+      shownBusDays = busTripDays(shownDays);
+      flexSummary = outcome.summary;
+    } else {
+      chosen = optimize(trips, cfg, opts.only || null, transfers, busDays, opening);
+    }
+    const advice = buildAdvice(chosen.best, shownDays, cfg, data, start, end, opts.only != null);
+    if (flexSummary) advice.push(flexAdviceNote(flexSummary));
     return {
-      start: start, end: end, weekdayCN: weekdayCN(start), cfg: cfg, days: days,
-      calendarStrip: calendarStrip(days), months: Array.from(
-        new Set(days.map(function (item) { return monthKey(item.day); }))
+      start: start, end: end, weekdayCN: weekdayCN(start), cfg: cfg, days: shownDays,
+      calendarStrip: calendarStrip(shownDays), months: Array.from(
+        new Set(shownDays.map(function (item) { return monthKey(item.day); }))
       ).sort(),
       openingSpent: openingSpent, best: chosen.best, results: chosen.results,
-      advice: advice, rideDays: busDays, busDays: busDays,
-      holidayDays: days.filter(function (item) { return item.kind === "holiday"; }).length,
+      advice: advice, rideDays: shownBusDays, busDays: shownBusDays,
+      holidayDays: shownDays.filter(function (item) { return item.kind === "holiday"; }).length,
+      flex: flexSummary,
       dataCoverage: { start: data.coverageStart, end: data.coverageEnd },
       kindCN: KIND_CN
     };

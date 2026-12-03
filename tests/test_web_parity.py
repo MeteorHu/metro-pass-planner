@@ -17,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from src import flex  # noqa: E402
 from src.calendar import (  # noqa: E402
     build_calendar,
     bus_trip_days,
@@ -51,6 +52,7 @@ KEY_MAP = {
     "month_context": "monthContext",
     "month_opening_spend": "monthOpeningSpend",
     "threshold_on_gross": "thresholdOnGross",
+    "flex_days": "flexDays",
 }
 
 
@@ -78,6 +80,17 @@ def make_specs():
         ("周末与假期也坐", "2027-02-01", {"bus_per_day": 1, "weekend_trips": 1, "holiday_trips": 1}, None),
         ("超出节假日数据范围", "2028-01-10", {"bus_per_day": 1}, None),
         ("早于开放日", "2026-11-28", {}, None),
+        ("调休 1 天 日期未定", "2026-12-01", {"first_day_trips": 1, "bus_per_day": 1,
+                                     "flex_days": 1}, None),
+        ("调休 3 天 日期未定", "2026-12-01", {"first_day_trips": 1, "bus_per_day": 1,
+                                     "flex_days": 3}, None),
+        ("月中调休 3 天", "2026-12-15", {"bus_per_day": 1, "flex_days": 3}, None),
+        ("跨月窗口调休 2 天", "2026-12-03", {"bus_per_day": 1, "flex_days": 2}, None),
+        ("春节调休 4 天", "2027-02-01", {"bus_per_day": 1, "flex_days": 4}, None),
+        ("调休叠加确定日期", "2026-12-01", {"first_day_trips": 1, "bus_per_day": 1,
+                                    "flex_days": 2, "excluded": ["2026-12-10"]}, None),
+        ("调休且指定档位", "2026-12-01", {"first_day_trips": 1, "bus_per_day": 1,
+                                   "flex_days": 2}, 45),
     ]
     day = date(2026, 12, 1)
     while day <= date(2027, 11, 30):
@@ -119,11 +132,19 @@ def py_snapshot(spec):
         opening_spent = month_opening_spend(start, cfg, data)
     opening = {(start.year, start.month): opening_spent}
 
-    best, results = optimize(
-        trips, cfg, only=only, transfers=transfers, bus_days=bus_days, opening=opening
-    )
+    if cfg.flex_days > 0:
+        analysis = flex.analyze(start, cfg, data, days, opening, only=only)
+        best, results = analysis.best, analysis.results
+        days = analysis.days_calendar
+        flex_summary = analysis.summary()
+    else:
+        best, results = optimize(
+            trips, cfg, only=only, transfers=transfers, bus_days=bus_days, opening=opening
+        )
+        flex_summary = None
     return {
         "start": start_iso,
+        "flex": flex_summary,
         "end": end_date(start).isoformat(),
         "strip": calendar_strip(days),
         "months": sorted({f"{item.day.year}-{item.day.month:02d}" for item in days}),
@@ -158,7 +179,9 @@ def py_snapshot(spec):
 def compare(testcase, expected, actual, label):
     for key, value in expected.items():
         got = actual[key]
-        if isinstance(value, list):
+        if isinstance(value, dict):
+            compare(testcase, value, got, f"{label}.{key}")
+        elif isinstance(value, list):
             testcase.assertEqual(len(value), len(got), f"{label}.{key} 长度")
             for index, (left, right) in enumerate(zip(value, got)):
                 if isinstance(left, dict):
@@ -203,6 +226,7 @@ class TestWebParity(unittest.TestCase):
             "monthContext": cfg.month_context,
             "monthOpeningSpend": cfg.month_opening_spend,
             "thresholdOnGross": cfg.threshold_on_gross,
+            "flexDays": cfg.flex_days,
         }
         compare(self, py_defaults, self.payload["defaults"], "默认参数")
 

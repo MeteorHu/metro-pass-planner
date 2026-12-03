@@ -14,7 +14,21 @@
   </div>
 </header>
 
+<div class="sticky-summary" id="sticky-summary" role="status" aria-live="polite"></div>
+
 <main class="wrap layout">
+  <div class="results-top">
+    <section class="results" id="results-top" aria-live="polite"></section>
+    <div class="export-bar">
+      <div class="export-copy">
+        <strong>方案卡</strong>
+        <span>一键导出 PDF 直接下载（图片版）；需要可选中文字请用左侧打印另存为 PDF。</span>
+      </div>
+      <button type="button" id="export" class="primary-btn">导出 PDF</button>
+      <span class="export-status" id="export-status" role="status" aria-live="polite"></span>
+    </div>
+  </div>
+
   <aside class="panel" aria-label="参数设置">
     <div class="panel-head">
       <h2>参数设置</h2>
@@ -74,10 +88,15 @@
         </label>
       </div>
       <label class="field">
+        <span class="field-label">调休天数（日期未定）</span>
+        <input type="number" data-field="flexDays" data-type="number" value="0" min="0" step="1">
+      </label>
+      <p class="hint">确定这个月要调休／请假几天、但不确定具体哪几天，就填天数：程序会枚举所有排布，给出净省区间与「最坏情况也最省」的档位。只从激活当月的工作日里扣，窗口跨月时次月不动。</p>
+      <label class="field">
         <span class="field-label">不坐车的日期</span>
         <input type="text" data-field="excluded" data-type="list" placeholder="如 2026-12-10,2026-12-11">
       </label>
-      <p class="hint">「首日乘车次数」留空即按日历规则；晚上才激活、当天只坐一趟就填 1。</p>
+      <p class="hint">「首日乘车次数」留空即按日历规则；晚上才激活、当天只坐一趟就填 1。日期已确定就填这里，两者可叠加。</p>
     </div>
 
     <div class="section">
@@ -148,16 +167,8 @@
     </div>
   </aside>
 
-  <div class="result-column">
-    <div class="export-bar">
-      <div class="export-copy">
-        <strong>方案卡</strong>
-        <span>一键导出 PDF 直接下载（图片版）；需要可选中文字请用左侧打印另存为 PDF。</span>
-      </div>
-      <button type="button" id="export" class="primary-btn">导出 PDF</button>
-      <span class="export-status" id="export-status" role="status" aria-live="polite"></span>
-    </div>
-    <section class="results" id="results" aria-live="polite"></section>
+  <div class="results-detail">
+    <section class="results" id="results-detail"></section>
   </div>
 </main>
 

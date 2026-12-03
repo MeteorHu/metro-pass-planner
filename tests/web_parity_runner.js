@@ -30,6 +30,23 @@ function snapshot(r) {
     busCost: r.best.busCost,
     transferSaved: r.best.transferSaved,
     exhaustDay: r.best.exhaustDay,
+    flex: r.flex ? {
+      days: r.flex.days,
+      month: r.flex.month,
+      candidateDays: r.flex.candidateDays,
+      arrangements: r.flex.arrangements,
+      classes: r.flex.classes,
+      robustIndex: r.flex.robustIndex,
+      robustLabel: r.flex.robustLabel,
+      savingMin: r.flex.savingMin,
+      savingMax: r.flex.savingMax,
+      ranges: r.flex.ranges.map(function (x) {
+        return {
+          count: x.count, label: x.label, savingMin: x.savingMin,
+          savingMax: x.savingMax, winRatio: x.winRatio
+        };
+      })
+    } : null,
     results: r.results.map(function (x) {
       return {
         count: x.plan ? x.plan.count : 0,

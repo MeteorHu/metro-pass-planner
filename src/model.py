@@ -57,6 +57,7 @@ class Config:
     holiday_trips: int = 0          # 法定假期每天几次
     first_day_trips: int | None = None  # 指定激活当天能坐几次；None = 按日历规则
     excluded: frozenset[date] = field(default_factory=frozenset)  # 请假/出差等不坐车的日期
+    flex_days: int = 0             # 激活当月预计不坐车、但日期未定的工作日天数
 
     # 公交与公交→轨道联乘优惠
     bus_fare: float = 2.0           # 公交单程票价（元）

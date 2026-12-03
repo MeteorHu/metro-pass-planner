@@ -15,8 +15,9 @@ from src.calendar import (
     flatten_transfers,
     load_data,
 )
+from src import flex
 from src.cli import main
-from src.model import PLANS, Config
+from src.model import PLANS, Config, DayInfo
 from src.planner import (
     breakeven_trips,
     build_advice,
@@ -470,6 +471,171 @@ class TestCli(unittest.TestCase):
         output = buf.getvalue()
         self.assertEqual(code, 0)
         self.assertIn("净省 42.00 元", output)
+
+
+class TestFlexDays(unittest.TestCase):
+    """「本月调休 N 天、日期未定」：枚举区间 + 最坏情况下也最省的稳健档位。"""
+
+    def ctx(self, start, **kwargs):
+        cfg = Config(**kwargs)
+        days = build_calendar(start, cfg, DATA)
+        opening = {(start.year, start.month): month_opening_spend(start, cfg, DATA)}
+        return cfg, days, opening
+
+    def test_default_is_off(self):
+        self.assertEqual(Config().flex_days, 0)
+
+    def test_candidates_only_in_activation_month(self):
+        cfg, days, opening = self.ctx(
+            date(2026, 12, 1), first_day_trips=1, bus_per_day=1, flex_days=1
+        )
+        a = flex.analyze(date(2026, 12, 1), cfg, DATA, days, opening)
+        self.assertEqual(a.month, "2026-12")
+        self.assertEqual(a.candidate_days, 23)
+        self.assertEqual(a.arrangements, 23)
+
+    def test_cross_month_window_still_only_counts_first_month(self):
+        # 12/3 激活，窗口到 2027-01-02；次月的工作日不能算进候选
+        cfg, days, opening = self.ctx(date(2026, 12, 3), bus_per_day=1, flex_days=2)
+        a = flex.analyze(date(2026, 12, 3), cfg, DATA, days, opening)
+        self.assertEqual(a.month, "2026-12")
+        self.assertEqual(a.candidate_days, 21)
+
+    def test_range_invariants_and_maximin(self):
+        cfg, days, opening = self.ctx(
+            date(2026, 12, 1), first_day_trips=1, bus_per_day=1, flex_days=3
+        )
+        a = flex.analyze(date(2026, 12, 1), cfg, DATA, days, opening)
+        self.assertEqual(len(a.ranges), 5)
+        self.assertEqual(a.days, 3)
+        self.assertEqual(a.arrangements, 1771)  # C(23,3)
+        for item in a.ranges:
+            self.assertLessEqual(item.saving_min, item.saving_max + 1e-9)
+        self.assertAlmostEqual(sum(item.win_ratio for item in a.ranges), 1.0, places=6)
+        self.assertEqual(
+            a.robust_index,
+            max(range(5), key=lambda i: a.ranges[i].saving_min),
+        )
+        # 明细与 hero 必须取自「推荐档净省最坏」的那个排布
+        self.assertAlmostEqual(a.best.saving, a.ranges[a.robust_index].saving_min, places=6)
+        self.assertEqual(len(a.days_calendar), 31)
+
+    def test_representative_calendar_removed_exactly_n_days(self):
+        cfg, days, opening = self.ctx(
+            date(2026, 12, 1), first_day_trips=1, bus_per_day=1, flex_days=3
+        )
+        a = flex.analyze(date(2026, 12, 1), cfg, DATA, days, opening)
+        removed = [d for d in a.days_calendar if d.kind == "excluded" and d.trips == 0]
+        self.assertEqual(len(removed), 3)
+        self.assertTrue(all(d.day.year == 2026 and d.day.month == 12 for d in removed))
+
+    def test_equivalence_classes_far_fewer_than_arrangements(self):
+        cfg, days, opening = self.ctx(
+            date(2026, 12, 1), first_day_trips=1, bus_per_day=1, flex_days=3
+        )
+        a = flex.analyze(date(2026, 12, 1), cfg, DATA, days, opening)
+        self.assertLess(a.classes, a.arrangements)
+
+    def test_excluded_and_flex_stack(self):
+        cfg, days, opening = self.ctx(
+            date(2026, 12, 1), first_day_trips=1, bus_per_day=1, flex_days=2,
+            excluded=frozenset({date(2026, 12, 10)}),
+        )
+        a = flex.analyze(date(2026, 12, 1), cfg, DATA, days, opening)
+        self.assertEqual(a.candidate_days, 22)
+        self.assertEqual(a.arrangements, 231)  # C(22,2)
+
+    def test_known_ranges(self):
+        # 12/1 晚激活 + 公交：调休 1 天时 45 次卡在 10.40~15.80 之间，
+        # 调休 2 天降到 0.60~6.00，调休 3 天任何档位最坏都亏 → 稳健档变「不买」。
+        for n, label, low, high in [
+            (1, "45次/210元", 10.40, 15.80),
+            (2, "45次/210元", 0.60, 6.00),
+            (3, "不买", 0.00, 0.00),
+        ]:
+            with self.subTest(flex_days=n):
+                cfg, days, opening = self.ctx(
+                    date(2026, 12, 1), first_day_trips=1, bus_per_day=1, flex_days=n
+                )
+                a = flex.analyze(date(2026, 12, 1), cfg, DATA, days, opening)
+                self.assertEqual(a.classes, 2)  # 差别只来自「首日是否被扣」
+                self.assertEqual(a.ranges[a.robust_index].label, label)
+                self.assertAlmostEqual(a.ranges[a.robust_index].saving_min, low, places=2)
+                self.assertAlmostEqual(a.ranges[a.robust_index].saving_max, high, places=2)
+
+    def test_equivalence_classes_match_brute_force(self):
+        """把 253 种排布逐组合穷举一遍，区间必须与等价类压缩完全一致。"""
+        from itertools import combinations
+
+        start = date(2026, 12, 1)
+        cfg, days, opening = self.ctx(
+            start, first_day_trips=1, bus_per_day=1, flex_days=2
+        )
+        candidate = [
+            i for i, item in enumerate(days)
+            if (item.day.year, item.day.month) == (start.year, start.month)
+            and item.kind in ("workday", "makeup") and item.trips > 0
+        ]
+        buckets = [[] for _ in range(5)]
+        for combo in combinations(candidate, 2):
+            removed = set(combo)
+            scenario = [
+                DayInfo(
+                    day=item.day,
+                    trips=0 if i in removed else item.trips,
+                    kind="excluded" if i in removed else item.kind,
+                    first=item.first,
+                )
+                for i, item in enumerate(days)
+            ]
+            _, results = optimize(
+                flatten(scenario), cfg,
+                transfers=flatten_transfers(scenario, cfg),
+                bus_days=bus_trip_days(scenario), opening=opening,
+            )
+            for j, result in enumerate(results):
+                buckets[j].append(result.saving)
+        self.assertEqual(len(buckets[0]), 253)
+        a = flex.analyze(start, cfg, DATA, days, opening)
+        for j in range(5):
+            self.assertAlmostEqual(min(buckets[j]), a.ranges[j].saving_min, places=6)
+            self.assertAlmostEqual(max(buckets[j]), a.ranges[j].saving_max, places=6)
+
+    def test_too_many_flex_days_is_rejected(self):
+        cfg, days, opening = self.ctx(
+            date(2026, 12, 1), bus_per_day=1, flex_days=99
+        )
+        with self.assertRaises(ValueError):
+            flex.analyze(date(2026, 12, 1), cfg, DATA, days, opening)
+
+    def test_cli_prints_range_and_robust_choice(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = main([
+                "2026-12-01", "--first-day-trips", "1", "--bus-per-day", "1",
+                "--flex-days", "3",
+            ])
+        output = buf.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("日期未定", output)
+        self.assertIn("稳健推荐", output)
+        self.assertIn("1771 种排布", output)
+        self.assertIn("净省", output)
+
+    def test_cli_rejects_too_many_flex_days(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = main(["2026-12-01", "--flex-days", "99"])
+        self.assertEqual(code, 2)
+
+    def test_cli_without_flex_is_unchanged(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = main(["2026-12-01", "--first-day-trips", "1", "--bus-per-day", "1"])
+        output = buf.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("净省 20.20 元", output)
+        self.assertNotIn("日期未定", output)
 
 
 if __name__ == "__main__":
